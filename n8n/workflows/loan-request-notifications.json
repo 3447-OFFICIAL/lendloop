@@ -1,0 +1,401 @@
+{
+  "id": "LendLoopNotify01",
+  "name": "LendLoop - Loan request notifications",
+  "active": false,
+  "nodes": [
+    {
+      "id": "3803c2cd-2b46-4352-a683-ab72fee404e0",
+      "name": "Loan event",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "69388c06-c76c-449e-a04e-619074990994",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lendloop/loan-event",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      }
+    },
+    {
+      "id": "19b81db7-43a5-4696-a1f0-33d0199ea23f",
+      "name": "Verify signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Shared helpers inlined at the top of every LendLoop Code node by n8n/build.mjs.\n// Same wire format as convex/lib/hmac.ts:\n//   X-LendLoop-Timestamp: <unix seconds>\n//   X-LendLoop-Signature: v1=<hex HMAC-SHA256(secret, \"<ts>.<METHOD>.<path>.<body>\")>\n// Needs NODE_FUNCTION_ALLOW_BUILTIN=crypto on the n8n instance.\nconst crypto = require('crypto');\nconst LENDLOOP_MAX_SKEW_SECONDS = 300;\n\nfunction lendloopSign(secret, method, path, body, nowSeconds) {\n  if (!secret) throw new Error('LendLoop signing secret is not configured');\n  const timestamp = String(nowSeconds ?? Math.floor(Date.now() / 1000));\n  const hex = crypto\n    .createHmac('sha256', secret)\n    .update(`${timestamp}.${method.toUpperCase()}.${path}.${body}`)\n    .digest('hex');\n  return { timestamp, signature: `v1=${hex}` };\n}\n\nfunction lendloopVerify(secret, method, path, body, timestamp, signature, nowSeconds) {\n  if (!secret) return { ok: false, reason: 'secret not configured' };\n  if (!timestamp || !signature) return { ok: false, reason: 'missing signature headers' };\n  if (!/^\\d{9,11}$/.test(timestamp)) return { ok: false, reason: 'bad timestamp' };\n  const now = nowSeconds ?? Math.floor(Date.now() / 1000);\n  if (Math.abs(now - Number(timestamp)) > LENDLOOP_MAX_SKEW_SECONDS) {\n    return { ok: false, reason: 'timestamp outside allowed window' };\n  }\n  const expected = lendloopSign(secret, method, path, body, Number(timestamp)).signature;\n  const a = Buffer.from(expected);\n  const b = Buffer.from(String(signature));\n  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {\n    return { ok: false, reason: 'signature mismatch' };\n  }\n  return { ok: true };\n}\n\n/** A signed request to Convex, shaped for the HTTP Request node that follows. */\nfunction lendloopRequest(siteUrl, secret, method, path, payload) {\n  if (!siteUrl) throw new Error('CONVEX_SITE_URL is not configured');\n  const body = payload === undefined ? '' : JSON.stringify(payload);\n  const { timestamp, signature } = lendloopSign(secret, method, path, body);\n  return {\n    url: siteUrl.replace(/\\/+$/, '') + path,\n    method,\n    body,\n    timestamp,\n    signature,\n  };\n}\n\n// Webhook \"Loan event\" -> verify the Convex signature over the raw body.\nconst LOAN_EVENT_SIGNING_PATH = '/loan-event';\nconst item = $input.first();\nconst headers = item.json.headers || {};\n\nlet raw;\ntry {\n  const buf = await this.helpers.getBinaryDataBuffer(0, 'data');\n  raw = buf.toString('utf8');\n} catch (e) {\n  // Raw body option off: fall back to re-serialising (works because Convex sends compact JSON).\n  raw = JSON.stringify(item.json.body ?? {});\n}\n\nconst check = lendloopVerify(\n  $env.LENDLOOP_OUTBOUND_SECRET,\n  'POST',\n  LOAN_EVENT_SIGNING_PATH,\n  raw,\n  headers['x-lendloop-timestamp'],\n  headers['x-lendloop-signature'],\n);\nif (!check.ok) {\n  // Reason stays in the execution log only; the caller just gets 401.\n  return [{ json: { valid: false, reason: check.reason } }];\n}\n\nlet event;\ntry {\n  event = JSON.parse(raw);\n} catch (e) {\n  return [{ json: { valid: false, reason: 'invalid JSON' } }];\n}\nconst allowed = ['loan.requested', 'loan.approved', 'loan.declined', 'loan.cancelled', 'loan.returned'];\nif (typeof event.eventId !== 'string' || !allowed.includes(event.type) || !event.loan || !event.recipient) {\n  return [{ json: { valid: false, reason: 'unexpected payload shape' } }];\n}\nreturn [{ json: { valid: true, event } }];\n"
+      }
+    },
+    {
+      "id": "23b53b28-de6e-48c0-ab28-cc37019580dd",
+      "name": "Signature valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "5c3f898f-68bb-4942-a200-7d6066e29f50",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "c44f29a2-5044-4c87-a92f-4fcd3a15bc6d",
+      "name": "Reject (401)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        660,
+        200
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"error\":\"invalid signature\"}",
+        "options": {
+          "responseCode": 401
+        }
+      }
+    },
+    {
+      "id": "070ed924-94ec-471e-a303-6b135dc34ab6",
+      "name": "Sign claim",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        -100
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Shared helpers inlined at the top of every LendLoop Code node by n8n/build.mjs.\n// Same wire format as convex/lib/hmac.ts:\n//   X-LendLoop-Timestamp: <unix seconds>\n//   X-LendLoop-Signature: v1=<hex HMAC-SHA256(secret, \"<ts>.<METHOD>.<path>.<body>\")>\n// Needs NODE_FUNCTION_ALLOW_BUILTIN=crypto on the n8n instance.\nconst crypto = require('crypto');\nconst LENDLOOP_MAX_SKEW_SECONDS = 300;\n\nfunction lendloopSign(secret, method, path, body, nowSeconds) {\n  if (!secret) throw new Error('LendLoop signing secret is not configured');\n  const timestamp = String(nowSeconds ?? Math.floor(Date.now() / 1000));\n  const hex = crypto\n    .createHmac('sha256', secret)\n    .update(`${timestamp}.${method.toUpperCase()}.${path}.${body}`)\n    .digest('hex');\n  return { timestamp, signature: `v1=${hex}` };\n}\n\nfunction lendloopVerify(secret, method, path, body, timestamp, signature, nowSeconds) {\n  if (!secret) return { ok: false, reason: 'secret not configured' };\n  if (!timestamp || !signature) return { ok: false, reason: 'missing signature headers' };\n  if (!/^\\d{9,11}$/.test(timestamp)) return { ok: false, reason: 'bad timestamp' };\n  const now = nowSeconds ?? Math.floor(Date.now() / 1000);\n  if (Math.abs(now - Number(timestamp)) > LENDLOOP_MAX_SKEW_SECONDS) {\n    return { ok: false, reason: 'timestamp outside allowed window' };\n  }\n  const expected = lendloopSign(secret, method, path, body, Number(timestamp)).signature;\n  const a = Buffer.from(expected);\n  const b = Buffer.from(String(signature));\n  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {\n    return { ok: false, reason: 'signature mismatch' };\n  }\n  return { ok: true };\n}\n\n/** A signed request to Convex, shaped for the HTTP Request node that follows. */\nfunction lendloopRequest(siteUrl, secret, method, path, payload) {\n  if (!siteUrl) throw new Error('CONVEX_SITE_URL is not configured');\n  const body = payload === undefined ? '' : JSON.stringify(payload);\n  const { timestamp, signature } = lendloopSign(secret, method, path, body);\n  return {\n    url: siteUrl.replace(/\\/+$/, '') + path,\n    method,\n    body,\n    timestamp,\n    signature,\n  };\n}\n\n// Ask Convex for the idempotency claim before notifying anyone.\nconst event = $('Verify signature').first().json.event;\nreturn [{\n  json: lendloopRequest($env.CONVEX_SITE_URL, $env.LENDLOOP_INBOUND_SECRET, 'POST', '/n8n/automation-events/claim', {\n    idempotencyKey: `notify:${event.eventId}`,\n    loanId: event.loan.id,\n    kind: 'request_notification',\n  }),\n}];\n"
+      }
+    },
+    {
+      "id": "5ae698c7-6947-4499-a95d-36af690c1f07",
+      "name": "Claim event",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        -100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-LendLoop-Timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "X-LendLoop-Signature",
+              "value": "={{ $json.signature }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.body }}"
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "d007480c-547d-4f47-a7af-e3bcfb807e93",
+      "name": "Claimed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        -100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "23dbd930-6df2-4dd0-acec-3035badf96f0",
+              "leftValue": "={{ $json.claimed }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "24be9fe0-0dba-43e6-afd4-858347aeec0b",
+      "name": "Already handled (200)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1320,
+        100
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"ok\":true,\"duplicate\":true}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    },
+    {
+      "id": "904c94c1-d241-4663-a654-13db6752bbcd",
+      "name": "Send notification (mock)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        -200
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Shared helpers inlined at the top of every LendLoop Code node by n8n/build.mjs.\n// Same wire format as convex/lib/hmac.ts:\n//   X-LendLoop-Timestamp: <unix seconds>\n//   X-LendLoop-Signature: v1=<hex HMAC-SHA256(secret, \"<ts>.<METHOD>.<path>.<body>\")>\n// Needs NODE_FUNCTION_ALLOW_BUILTIN=crypto on the n8n instance.\nconst crypto = require('crypto');\nconst LENDLOOP_MAX_SKEW_SECONDS = 300;\n\nfunction lendloopSign(secret, method, path, body, nowSeconds) {\n  if (!secret) throw new Error('LendLoop signing secret is not configured');\n  const timestamp = String(nowSeconds ?? Math.floor(Date.now() / 1000));\n  const hex = crypto\n    .createHmac('sha256', secret)\n    .update(`${timestamp}.${method.toUpperCase()}.${path}.${body}`)\n    .digest('hex');\n  return { timestamp, signature: `v1=${hex}` };\n}\n\nfunction lendloopVerify(secret, method, path, body, timestamp, signature, nowSeconds) {\n  if (!secret) return { ok: false, reason: 'secret not configured' };\n  if (!timestamp || !signature) return { ok: false, reason: 'missing signature headers' };\n  if (!/^\\d{9,11}$/.test(timestamp)) return { ok: false, reason: 'bad timestamp' };\n  const now = nowSeconds ?? Math.floor(Date.now() / 1000);\n  if (Math.abs(now - Number(timestamp)) > LENDLOOP_MAX_SKEW_SECONDS) {\n    return { ok: false, reason: 'timestamp outside allowed window' };\n  }\n  const expected = lendloopSign(secret, method, path, body, Number(timestamp)).signature;\n  const a = Buffer.from(expected);\n  const b = Buffer.from(String(signature));\n  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {\n    return { ok: false, reason: 'signature mismatch' };\n  }\n  return { ok: true };\n}\n\n/** A signed request to Convex, shaped for the HTTP Request node that follows. */\nfunction lendloopRequest(siteUrl, secret, method, path, payload) {\n  if (!siteUrl) throw new Error('CONVEX_SITE_URL is not configured');\n  const body = payload === undefined ? '' : JSON.stringify(payload);\n  const { timestamp, signature } = lendloopSign(secret, method, path, body);\n  return {\n    url: siteUrl.replace(/\\/+$/, '') + path,\n    method,\n    body,\n    timestamp,\n    signature,\n  };\n}\n\n// MOCK delivery. Swap this node for a Send Email / Slack node in production.\n// Only the minimal payload fields are used, and nothing personal is logged.\nconst event = $('Verify signature').first().json.event;\nconst lines = {\n  'loan.requested': `${event.tool.name}: someone asked to borrow it for ${event.loan.startDate} to ${event.loan.endDate}.`,\n  'loan.approved': `${event.tool.name}: your request for ${event.loan.startDate} to ${event.loan.endDate} was approved.`,\n  'loan.declined': `${event.tool.name}: your request was declined.`,\n  'loan.cancelled': `${event.tool.name}: a request was cancelled.`,\n  'loan.returned': `${event.tool.name}: marked returned. Thanks for borrowing.`,\n};\nlet status = 'sent';\nlet detail = 'mock delivery';\ntry {\n  if (!event.recipient.email) throw new Error('recipient has no email on file');\n  const message = { to: event.recipient.email, subject: 'LendLoop update', text: `Hi ${event.recipient.name}, ${lines[event.type]}` };\n  // A real channel would send `message` here.\n  void message;\n} catch (e) {\n  status = 'failed';\n  detail = String(e.message || e).slice(0, 200);\n}\nreturn [{ json: { status, detail } }];\n"
+      }
+    },
+    {
+      "id": "f01ac652-9a77-43fd-a8db-e16691ecac02",
+      "name": "Sign completion",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        -200
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Shared helpers inlined at the top of every LendLoop Code node by n8n/build.mjs.\n// Same wire format as convex/lib/hmac.ts:\n//   X-LendLoop-Timestamp: <unix seconds>\n//   X-LendLoop-Signature: v1=<hex HMAC-SHA256(secret, \"<ts>.<METHOD>.<path>.<body>\")>\n// Needs NODE_FUNCTION_ALLOW_BUILTIN=crypto on the n8n instance.\nconst crypto = require('crypto');\nconst LENDLOOP_MAX_SKEW_SECONDS = 300;\n\nfunction lendloopSign(secret, method, path, body, nowSeconds) {\n  if (!secret) throw new Error('LendLoop signing secret is not configured');\n  const timestamp = String(nowSeconds ?? Math.floor(Date.now() / 1000));\n  const hex = crypto\n    .createHmac('sha256', secret)\n    .update(`${timestamp}.${method.toUpperCase()}.${path}.${body}`)\n    .digest('hex');\n  return { timestamp, signature: `v1=${hex}` };\n}\n\nfunction lendloopVerify(secret, method, path, body, timestamp, signature, nowSeconds) {\n  if (!secret) return { ok: false, reason: 'secret not configured' };\n  if (!timestamp || !signature) return { ok: false, reason: 'missing signature headers' };\n  if (!/^\\d{9,11}$/.test(timestamp)) return { ok: false, reason: 'bad timestamp' };\n  const now = nowSeconds ?? Math.floor(Date.now() / 1000);\n  if (Math.abs(now - Number(timestamp)) > LENDLOOP_MAX_SKEW_SECONDS) {\n    return { ok: false, reason: 'timestamp outside allowed window' };\n  }\n  const expected = lendloopSign(secret, method, path, body, Number(timestamp)).signature;\n  const a = Buffer.from(expected);\n  const b = Buffer.from(String(signature));\n  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {\n    return { ok: false, reason: 'signature mismatch' };\n  }\n  return { ok: true };\n}\n\n/** A signed request to Convex, shaped for the HTTP Request node that follows. */\nfunction lendloopRequest(siteUrl, secret, method, path, payload) {\n  if (!siteUrl) throw new Error('CONVEX_SITE_URL is not configured');\n  const body = payload === undefined ? '' : JSON.stringify(payload);\n  const { timestamp, signature } = lendloopSign(secret, method, path, body);\n  return {\n    url: siteUrl.replace(/\\/+$/, '') + path,\n    method,\n    body,\n    timestamp,\n    signature,\n  };\n}\n\n// Write the outcome back to Convex. Completing an already-sent key is a no-op there.\nconst event = $('Verify signature').first().json.event;\nconst outcome = $('Send notification (mock)').first().json;\nreturn [{\n  json: lendloopRequest($env.CONVEX_SITE_URL, $env.LENDLOOP_INBOUND_SECRET, 'POST', '/n8n/automation-events/complete', {\n    idempotencyKey: `notify:${event.eventId}`,\n    status: outcome.status,\n    detail: outcome.detail,\n  }),\n}];\n"
+      }
+    },
+    {
+      "id": "9f7234a4-e2d5-422a-aaea-dfa583d1528f",
+      "name": "Write back status",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1760,
+        -200
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-LendLoop-Timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "X-LendLoop-Signature",
+              "value": "={{ $json.signature }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.body }}"
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "a0594c02-655a-4bc1-a882-ca3fb59c6acb",
+      "name": "Done (200)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1980,
+        -200
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"ok\":true}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Loan event": {
+      "main": [
+        [
+          {
+            "node": "Verify signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify signature": {
+      "main": [
+        [
+          {
+            "node": "Signature valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Signature valid?": {
+      "main": [
+        [
+          {
+            "node": "Sign claim",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reject (401)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign claim": {
+      "main": [
+        [
+          {
+            "node": "Claim event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim event": {
+      "main": [
+        [
+          {
+            "node": "Claimed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claimed?": {
+      "main": [
+        [
+          {
+            "node": "Send notification (mock)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Already handled (200)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send notification (mock)": {
+      "main": [
+        [
+          {
+            "node": "Sign completion",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign completion": {
+      "main": [
+        [
+          {
+            "node": "Write back status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write back status": {
+      "main": [
+        [
+          {
+            "node": "Done (200)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "none",
+    "errorWorkflow": "LendLoopErrors01"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "tags": []
+}

@@ -1,0 +1,28 @@
+# Local n8n for LendLoop. Usage:
+#   cp n8n/.env.example n8n/.env   # fill in the values
+#   docker compose up -d
+#   docker compose exec n8n n8n import:workflow --separate --input=/workflows
+# Then open http://localhost:5678, activate the three LendLoop workflows.
+services:
+  n8n:
+    image: n8nio/n8n:latest # pin a specific version for anything beyond local use
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5678:5678"
+    env_file: n8n/.env
+    environment:
+      # Code nodes read the signing secrets and site URL from the environment
+      # and use Node's crypto module for HMAC.
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
+      NODE_FUNCTION_ALLOW_BUILTIN: crypto
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      N8N_PERSONALIZATION_ENABLED: "false"
+      # Public URL n8n prints for the webhook; use a tunnel (e.g. ngrok) so
+      # Convex's cloud can reach it, and set the same URL in Convex.
+      WEBHOOK_URL: ${N8N_WEBHOOK_URL:-http://localhost:5678/}
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./n8n/workflows:/workflows:ro
+
+volumes:
+  n8n_data:

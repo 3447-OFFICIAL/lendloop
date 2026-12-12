@@ -1,0 +1,350 @@
+{
+  "id": "LendLoopOverdue1",
+  "name": "LendLoop - Daily overdue reminders",
+  "active": false,
+  "nodes": [
+    {
+      "id": "39f3c4c2-91d8-4cd8-a532-b1244bbdf55c",
+      "name": "Every day 09:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "triggerAtHour": 9
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "cb2e8c4a-34fe-4612-a52a-693ff6f142d2",
+      "name": "Sign overdue fetch",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Shared helpers inlined at the top of every LendLoop Code node by n8n/build.mjs.\n// Same wire format as convex/lib/hmac.ts:\n//   X-LendLoop-Timestamp: <unix seconds>\n//   X-LendLoop-Signature: v1=<hex HMAC-SHA256(secret, \"<ts>.<METHOD>.<path>.<body>\")>\n// Needs NODE_FUNCTION_ALLOW_BUILTIN=crypto on the n8n instance.\nconst crypto = require('crypto');\nconst LENDLOOP_MAX_SKEW_SECONDS = 300;\n\nfunction lendloopSign(secret, method, path, body, nowSeconds) {\n  if (!secret) throw new Error('LendLoop signing secret is not configured');\n  const timestamp = String(nowSeconds ?? Math.floor(Date.now() / 1000));\n  const hex = crypto\n    .createHmac('sha256', secret)\n    .update(`${timestamp}.${method.toUpperCase()}.${path}.${body}`)\n    .digest('hex');\n  return { timestamp, signature: `v1=${hex}` };\n}\n\nfunction lendloopVerify(secret, method, path, body, timestamp, signature, nowSeconds) {\n  if (!secret) return { ok: false, reason: 'secret not configured' };\n  if (!timestamp || !signature) return { ok: false, reason: 'missing signature headers' };\n  if (!/^\\d{9,11}$/.test(timestamp)) return { ok: false, reason: 'bad timestamp' };\n  const now = nowSeconds ?? Math.floor(Date.now() / 1000);\n  if (Math.abs(now - Number(timestamp)) > LENDLOOP_MAX_SKEW_SECONDS) {\n    return { ok: false, reason: 'timestamp outside allowed window' };\n  }\n  const expected = lendloopSign(secret, method, path, body, Number(timestamp)).signature;\n  const a = Buffer.from(expected);\n  const b = Buffer.from(String(signature));\n  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {\n    return { ok: false, reason: 'signature mismatch' };\n  }\n  return { ok: true };\n}\n\n/** A signed request to Convex, shaped for the HTTP Request node that follows. */\nfunction lendloopRequest(siteUrl, secret, method, path, payload) {\n  if (!siteUrl) throw new Error('CONVEX_SITE_URL is not configured');\n  const body = payload === undefined ? '' : JSON.stringify(payload);\n  const { timestamp, signature } = lendloopSign(secret, method, path, body);\n  return {\n    url: siteUrl.replace(/\\/+$/, '') + path,\n    method,\n    body,\n    timestamp,\n    signature,\n  };\n}\n\n// Signed GET for the overdue list. Convex works out \"today\" in UTC.\nreturn [{ json: lendloopRequest($env.CONVEX_SITE_URL, $env.LENDLOOP_INBOUND_SECRET, 'GET', '/n8n/overdue-loans') }];\n"
+      }
+    },
+    {
+      "id": "00739ccc-edb2-49b9-abd7-73973002249d",
+      "name": "Fetch overdue loans",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-LendLoop-Timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "X-LendLoop-Signature",
+              "value": "={{ $json.signature }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "ffe54d56-f80b-49ae-a9fe-7e0fa0f08607",
+      "name": "Split overdue loans",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Shared helpers inlined at the top of every LendLoop Code node by n8n/build.mjs.\n// Same wire format as convex/lib/hmac.ts:\n//   X-LendLoop-Timestamp: <unix seconds>\n//   X-LendLoop-Signature: v1=<hex HMAC-SHA256(secret, \"<ts>.<METHOD>.<path>.<body>\")>\n// Needs NODE_FUNCTION_ALLOW_BUILTIN=crypto on the n8n instance.\nconst crypto = require('crypto');\nconst LENDLOOP_MAX_SKEW_SECONDS = 300;\n\nfunction lendloopSign(secret, method, path, body, nowSeconds) {\n  if (!secret) throw new Error('LendLoop signing secret is not configured');\n  const timestamp = String(nowSeconds ?? Math.floor(Date.now() / 1000));\n  const hex = crypto\n    .createHmac('sha256', secret)\n    .update(`${timestamp}.${method.toUpperCase()}.${path}.${body}`)\n    .digest('hex');\n  return { timestamp, signature: `v1=${hex}` };\n}\n\nfunction lendloopVerify(secret, method, path, body, timestamp, signature, nowSeconds) {\n  if (!secret) return { ok: false, reason: 'secret not configured' };\n  if (!timestamp || !signature) return { ok: false, reason: 'missing signature headers' };\n  if (!/^\\d{9,11}$/.test(timestamp)) return { ok: false, reason: 'bad timestamp' };\n  const now = nowSeconds ?? Math.floor(Date.now() / 1000);\n  if (Math.abs(now - Number(timestamp)) > LENDLOOP_MAX_SKEW_SECONDS) {\n    return { ok: false, reason: 'timestamp outside allowed window' };\n  }\n  const expected = lendloopSign(secret, method, path, body, Number(timestamp)).signature;\n  const a = Buffer.from(expected);\n  const b = Buffer.from(String(signature));\n  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {\n    return { ok: false, reason: 'signature mismatch' };\n  }\n  return { ok: true };\n}\n\n/** A signed request to Convex, shaped for the HTTP Request node that follows. */\nfunction lendloopRequest(siteUrl, secret, method, path, payload) {\n  if (!siteUrl) throw new Error('CONVEX_SITE_URL is not configured');\n  const body = payload === undefined ? '' : JSON.stringify(payload);\n  const { timestamp, signature } = lendloopSign(secret, method, path, body);\n  return {\n    url: siteUrl.replace(/\\/+$/, '') + path,\n    method,\n    body,\n    timestamp,\n    signature,\n  };\n}\n\n// One item per overdue loan, each with its once-a-day idempotency key.\nconst { today, loans } = $input.first().json;\nreturn (loans || []).map((loan) => ({\n  json: { today, loan, idempotencyKey: `reminder:${loan.loanId}:${today}` },\n}));\n"
+      }
+    },
+    {
+      "id": "1e2ff029-4ab5-4c00-a600-52062802cac4",
+      "name": "Sign claim",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Shared helpers inlined at the top of every LendLoop Code node by n8n/build.mjs.\n// Same wire format as convex/lib/hmac.ts:\n//   X-LendLoop-Timestamp: <unix seconds>\n//   X-LendLoop-Signature: v1=<hex HMAC-SHA256(secret, \"<ts>.<METHOD>.<path>.<body>\")>\n// Needs NODE_FUNCTION_ALLOW_BUILTIN=crypto on the n8n instance.\nconst crypto = require('crypto');\nconst LENDLOOP_MAX_SKEW_SECONDS = 300;\n\nfunction lendloopSign(secret, method, path, body, nowSeconds) {\n  if (!secret) throw new Error('LendLoop signing secret is not configured');\n  const timestamp = String(nowSeconds ?? Math.floor(Date.now() / 1000));\n  const hex = crypto\n    .createHmac('sha256', secret)\n    .update(`${timestamp}.${method.toUpperCase()}.${path}.${body}`)\n    .digest('hex');\n  return { timestamp, signature: `v1=${hex}` };\n}\n\nfunction lendloopVerify(secret, method, path, body, timestamp, signature, nowSeconds) {\n  if (!secret) return { ok: false, reason: 'secret not configured' };\n  if (!timestamp || !signature) return { ok: false, reason: 'missing signature headers' };\n  if (!/^\\d{9,11}$/.test(timestamp)) return { ok: false, reason: 'bad timestamp' };\n  const now = nowSeconds ?? Math.floor(Date.now() / 1000);\n  if (Math.abs(now - Number(timestamp)) > LENDLOOP_MAX_SKEW_SECONDS) {\n    return { ok: false, reason: 'timestamp outside allowed window' };\n  }\n  const expected = lendloopSign(secret, method, path, body, Number(timestamp)).signature;\n  const a = Buffer.from(expected);\n  const b = Buffer.from(String(signature));\n  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {\n    return { ok: false, reason: 'signature mismatch' };\n  }\n  return { ok: true };\n}\n\n/** A signed request to Convex, shaped for the HTTP Request node that follows. */\nfunction lendloopRequest(siteUrl, secret, method, path, payload) {\n  if (!siteUrl) throw new Error('CONVEX_SITE_URL is not configured');\n  const body = payload === undefined ? '' : JSON.stringify(payload);\n  const { timestamp, signature } = lendloopSign(secret, method, path, body);\n  return {\n    url: siteUrl.replace(/\\/+$/, '') + path,\n    method,\n    body,\n    timestamp,\n    signature,\n  };\n}\n\n// Runs once per item: claim today's reminder for this loan.\nconst { loan, idempotencyKey } = $json;\nreturn {\n  json: lendloopRequest($env.CONVEX_SITE_URL, $env.LENDLOOP_INBOUND_SECRET, 'POST', '/n8n/automation-events/claim', {\n    idempotencyKey,\n    loanId: loan.loanId,\n    kind: 'overdue_reminder',\n  }),\n};\n"
+      }
+    },
+    {
+      "id": "ccec9403-9516-43d1-a0f0-da954b2d8a6c",
+      "name": "Claim reminder",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1100,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-LendLoop-Timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "X-LendLoop-Signature",
+              "value": "={{ $json.signature }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.body }}"
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "b605a1cb-4d2b-4e07-a211-94c8ffb8f6d5",
+      "name": "Claimed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1320,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "0e2c88dd-cade-413e-a2ed-adb83e9d8aba",
+              "leftValue": "={{ $json.claimed }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "d96c912e-53eb-4a62-a6a6-7d07f8e7a266",
+      "name": "Send reminder (mock)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        -100
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Shared helpers inlined at the top of every LendLoop Code node by n8n/build.mjs.\n// Same wire format as convex/lib/hmac.ts:\n//   X-LendLoop-Timestamp: <unix seconds>\n//   X-LendLoop-Signature: v1=<hex HMAC-SHA256(secret, \"<ts>.<METHOD>.<path>.<body>\")>\n// Needs NODE_FUNCTION_ALLOW_BUILTIN=crypto on the n8n instance.\nconst crypto = require('crypto');\nconst LENDLOOP_MAX_SKEW_SECONDS = 300;\n\nfunction lendloopSign(secret, method, path, body, nowSeconds) {\n  if (!secret) throw new Error('LendLoop signing secret is not configured');\n  const timestamp = String(nowSeconds ?? Math.floor(Date.now() / 1000));\n  const hex = crypto\n    .createHmac('sha256', secret)\n    .update(`${timestamp}.${method.toUpperCase()}.${path}.${body}`)\n    .digest('hex');\n  return { timestamp, signature: `v1=${hex}` };\n}\n\nfunction lendloopVerify(secret, method, path, body, timestamp, signature, nowSeconds) {\n  if (!secret) return { ok: false, reason: 'secret not configured' };\n  if (!timestamp || !signature) return { ok: false, reason: 'missing signature headers' };\n  if (!/^\\d{9,11}$/.test(timestamp)) return { ok: false, reason: 'bad timestamp' };\n  const now = nowSeconds ?? Math.floor(Date.now() / 1000);\n  if (Math.abs(now - Number(timestamp)) > LENDLOOP_MAX_SKEW_SECONDS) {\n    return { ok: false, reason: 'timestamp outside allowed window' };\n  }\n  const expected = lendloopSign(secret, method, path, body, Number(timestamp)).signature;\n  const a = Buffer.from(expected);\n  const b = Buffer.from(String(signature));\n  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {\n    return { ok: false, reason: 'signature mismatch' };\n  }\n  return { ok: true };\n}\n\n/** A signed request to Convex, shaped for the HTTP Request node that follows. */\nfunction lendloopRequest(siteUrl, secret, method, path, payload) {\n  if (!siteUrl) throw new Error('CONVEX_SITE_URL is not configured');\n  const body = payload === undefined ? '' : JSON.stringify(payload);\n  const { timestamp, signature } = lendloopSign(secret, method, path, body);\n  return {\n    url: siteUrl.replace(/\\/+$/, '') + path,\n    method,\n    body,\n    timestamp,\n    signature,\n  };\n}\n\n// MOCK reminder, once per claimed loan. Swap for a Send Email node in production.\nconst { loan, idempotencyKey } = $('Split overdue loans').item.json;\nlet status = 'sent';\nlet detail = 'mock delivery';\ntry {\n  if (!loan.borrower || !loan.borrower.email) throw new Error('borrower has no email on file');\n  const message = {\n    to: loan.borrower.email,\n    subject: `Reminder: ${loan.toolName} was due back`,\n    text: `Hi ${loan.borrower.name}, ${loan.toolName} was due back on ${loan.endDate} (${loan.daysOverdue} day(s) ago). Please return it or contact the lender.`,\n  };\n  void message;\n} catch (e) {\n  status = 'failed';\n  detail = String(e.message || e).slice(0, 200);\n}\nreturn { json: { idempotencyKey, status, detail } };\n"
+      }
+    },
+    {
+      "id": "98516c88-e287-47fa-a965-0b5d4562e156",
+      "name": "Sign completion",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1760,
+        -100
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Shared helpers inlined at the top of every LendLoop Code node by n8n/build.mjs.\n// Same wire format as convex/lib/hmac.ts:\n//   X-LendLoop-Timestamp: <unix seconds>\n//   X-LendLoop-Signature: v1=<hex HMAC-SHA256(secret, \"<ts>.<METHOD>.<path>.<body>\")>\n// Needs NODE_FUNCTION_ALLOW_BUILTIN=crypto on the n8n instance.\nconst crypto = require('crypto');\nconst LENDLOOP_MAX_SKEW_SECONDS = 300;\n\nfunction lendloopSign(secret, method, path, body, nowSeconds) {\n  if (!secret) throw new Error('LendLoop signing secret is not configured');\n  const timestamp = String(nowSeconds ?? Math.floor(Date.now() / 1000));\n  const hex = crypto\n    .createHmac('sha256', secret)\n    .update(`${timestamp}.${method.toUpperCase()}.${path}.${body}`)\n    .digest('hex');\n  return { timestamp, signature: `v1=${hex}` };\n}\n\nfunction lendloopVerify(secret, method, path, body, timestamp, signature, nowSeconds) {\n  if (!secret) return { ok: false, reason: 'secret not configured' };\n  if (!timestamp || !signature) return { ok: false, reason: 'missing signature headers' };\n  if (!/^\\d{9,11}$/.test(timestamp)) return { ok: false, reason: 'bad timestamp' };\n  const now = nowSeconds ?? Math.floor(Date.now() / 1000);\n  if (Math.abs(now - Number(timestamp)) > LENDLOOP_MAX_SKEW_SECONDS) {\n    return { ok: false, reason: 'timestamp outside allowed window' };\n  }\n  const expected = lendloopSign(secret, method, path, body, Number(timestamp)).signature;\n  const a = Buffer.from(expected);\n  const b = Buffer.from(String(signature));\n  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {\n    return { ok: false, reason: 'signature mismatch' };\n  }\n  return { ok: true };\n}\n\n/** A signed request to Convex, shaped for the HTTP Request node that follows. */\nfunction lendloopRequest(siteUrl, secret, method, path, payload) {\n  if (!siteUrl) throw new Error('CONVEX_SITE_URL is not configured');\n  const body = payload === undefined ? '' : JSON.stringify(payload);\n  const { timestamp, signature } = lendloopSign(secret, method, path, body);\n  return {\n    url: siteUrl.replace(/\\/+$/, '') + path,\n    method,\n    body,\n    timestamp,\n    signature,\n  };\n}\n\n// Write the reminder outcome back to Convex (idempotent there).\nconst { idempotencyKey, status, detail } = $json;\nreturn {\n  json: lendloopRequest($env.CONVEX_SITE_URL, $env.LENDLOOP_INBOUND_SECRET, 'POST', '/n8n/automation-events/complete', {\n    idempotencyKey,\n    status,\n    detail,\n  }),\n};\n"
+      }
+    },
+    {
+      "id": "f824e55c-76ec-4aa4-afb8-ee4f52811e0e",
+      "name": "Write back status",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1980,
+        -100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-LendLoop-Timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "X-LendLoop-Signature",
+              "value": "={{ $json.signature }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.body }}"
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    }
+  ],
+  "connections": {
+    "Every day 09:00": {
+      "main": [
+        [
+          {
+            "node": "Sign overdue fetch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign overdue fetch": {
+      "main": [
+        [
+          {
+            "node": "Fetch overdue loans",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch overdue loans": {
+      "main": [
+        [
+          {
+            "node": "Split overdue loans",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split overdue loans": {
+      "main": [
+        [
+          {
+            "node": "Sign claim",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign claim": {
+      "main": [
+        [
+          {
+            "node": "Claim reminder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim reminder": {
+      "main": [
+        [
+          {
+            "node": "Claimed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claimed?": {
+      "main": [
+        [
+          {
+            "node": "Send reminder (mock)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Send reminder (mock)": {
+      "main": [
+        [
+          {
+            "node": "Sign completion",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign completion": {
+      "main": [
+        [
+          {
+            "node": "Write back status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "none",
+    "errorWorkflow": "LendLoopErrors01"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "tags": []
+}
